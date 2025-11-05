@@ -6,6 +6,7 @@ const bcrypt = require("bcryptjs");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const userUtils = require("./utils/userUtils");
 
 const app = express();
 app.use(cors());

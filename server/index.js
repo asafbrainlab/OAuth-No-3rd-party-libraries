@@ -8,6 +8,29 @@ const fs = require("fs");
 const path = require("path");
 const userUtils = require("./utils/userUtils");
 
+// PKCE Helper Functions
+function base64URLEncode(str) {
+  return str.toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=/g, '');
+}
+
+function sha256(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest();
+}
+
+function verifyCodeChallenge(verifier, challenge, method = 'S256') {
+  if (method === 'S256') {
+    const hash = sha256(verifier);
+    const encoded = base64URLEncode(hash);
+    return encoded === challenge;
+  } else if (method === 'plain') {
+    return verifier === challenge;
+  }
+  return false;
+}
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "500000000mb" }));
@@ -315,7 +338,7 @@ app.get("/auth/users", authenticateToken, function (req, res) {
 
 // Step 1: OAuth Authorization Endpoint
 app.get("/oauth/authorize", function (req, res) {
-  const { client_id, redirect_uri, response_type, scope, state } = req.query;
+  const { client_id, redirect_uri, response_type, scope, state, code_challenge, code_challenge_method } = req.query;
   
   // Validate required parameters
   if (!client_id || !redirect_uri || !response_type || !state) {
@@ -351,21 +374,46 @@ app.get("/oauth/authorize", function (req, res) {
       error_description: 'Only authorization_code flow is supported'
     });
   }
+
+  // PKCE validation for public clients
+  if (client.type === 'public' && !code_challenge) {
+    return res.status(400).json({ 
+      error: 'invalid_request',
+      error_description: 'PKCE code_challenge is required for public clients'
+    });
+  }
+
+  // Validate PKCE method if provided
+  if (code_challenge && code_challenge_method && !['S256', 'plain'].includes(code_challenge_method)) {
+    return res.status(400).json({ 
+      error: 'invalid_request',
+      error_description: 'Unsupported code_challenge_method. Only S256 and plain are supported'
+    });
+  }
   
   // Return authorization URL for client to redirect user
-  const authUrl = `http://localhost:1000/oauth/login?client_id=${client_id}&redirect_uri=${encodeURIComponent(redirect_uri)}&state=${state}&scope=${scope || 'read'}`;
+  let authUrl = `http://localhost:1000/oauth/login?client_id=${client_id}&redirect_uri=${encodeURIComponent(redirect_uri)}&state=${state}&scope=${scope || 'read'}`;
+  
+  // Add PKCE parameters to auth URL if present
+  if (code_challenge) {
+    authUrl += `&code_challenge=${encodeURIComponent(code_challenge)}`;
+    if (code_challenge_method) {
+      authUrl += `&code_challenge_method=${code_challenge_method}`;
+    }
+  }
   
   res.json({
     authorization_url: authUrl,
     client_name: client.name,
     client_description: client.description,
-    requested_scope: scope || 'read'
+    requested_scope: scope || 'read',
+    pkce_required: client.type === 'public'
   });
 });
 
 // OAuth Login Page (Authorization UI)
 app.get("/oauth/login", function (req, res) {
-  const { client_id, redirect_uri, state, scope } = req.query;
+  const { client_id, redirect_uri, state, scope, code_challenge, code_challenge_method } = req.query;
   
   const clients = readOAuthFile(clientsFile);
   const client = clients.find(c => c.client_id === client_id);
@@ -509,7 +557,7 @@ app.get("/oauth/login", function (req, res) {
 // Step 2: Handle OAuth Authentication & Generate Authorization Code
 app.post("/oauth/authenticate", async function (req, res) {
   try {
-    const { email, password, client_id, redirect_uri, state, scope } = req.body;
+    const { email, password, client_id, redirect_uri, state, scope, code_challenge, code_challenge_method } = req.body;
     
     // Validate client
     const clients = readOAuthFile(clientsFile);
@@ -550,7 +598,7 @@ app.post("/oauth/authenticate", async function (req, res) {
     const now = Date.now();
     const validCodes = authCodes.filter(ac => ac.expires_at > now);
     
-    validCodes.push({
+    const authCodeEntry = {
       code: authCode,
       client_id,
       user_id: user.id,
@@ -559,7 +607,15 @@ app.post("/oauth/authenticate", async function (req, res) {
       expires_at: now + (10 * 60 * 1000), // 10 minutes
       used: false,
       created_at: now
-    });
+    };
+
+    // Add PKCE parameters if present
+    if (code_challenge) {
+      authCodeEntry.code_challenge = code_challenge;
+      authCodeEntry.code_challenge_method = code_challenge_method || 'S256';
+    }
+
+    validCodes.push(authCodeEntry);
     
     writeOAuthFile(authCodesFile, validCodes);
     
@@ -581,7 +637,7 @@ app.post("/oauth/authenticate", async function (req, res) {
 // Step 3: Token Endpoint - Exchange Authorization Code for Access Token
 app.post("/oauth/token", function (req, res) {
   try {
-    const { grant_type, code, client_id, client_secret, redirect_uri } = req.body;
+    const { grant_type, code, client_id, client_secret, redirect_uri, code_verifier } = req.body;
     
     // Validate grant type
     if (grant_type !== 'authorization_code') {
@@ -593,14 +649,30 @@ app.post("/oauth/token", function (req, res) {
     
     // Validate client credentials
     const clients = readOAuthFile(clientsFile);
-    const client = clients.find(c => 
-      c.client_id === client_id && c.client_secret === client_secret
-    );
+    const client = clients.find(c => c.client_id === client_id);
     
     if (!client) {
       return res.status(401).json({ 
         error: 'invalid_client',
-        error_description: 'Invalid client credentials'
+        error_description: 'Invalid client_id'
+      });
+    }
+
+    // For confidential clients, validate client_secret
+    if (client.type === 'confidential') {
+      if (!client_secret || client.client_secret !== client_secret) {
+        return res.status(401).json({ 
+          error: 'invalid_client',
+          error_description: 'Invalid client credentials'
+        });
+      }
+    }
+    
+    // For public clients, PKCE must be used
+    if (client.type === 'public' && !authCodeData.code_challenge) {
+      return res.status(400).json({ 
+        error: 'invalid_grant',
+        error_description: 'PKCE is required for public clients'
       });
     }
     
@@ -622,6 +694,29 @@ app.post("/oauth/token", function (req, res) {
     }
     
     const authCodeData = authCodes[authCodeIndex];
+    
+    // PKCE verification if code_challenge was used
+    if (authCodeData.code_challenge) {
+      if (!code_verifier) {
+        return res.status(400).json({ 
+          error: 'invalid_request',
+          error_description: 'code_verifier is required when PKCE was used'
+        });
+      }
+      
+      const isValidPKCE = verifyCodeChallenge(
+        code_verifier, 
+        authCodeData.code_challenge, 
+        authCodeData.code_challenge_method
+      );
+      
+      if (!isValidPKCE) {
+        return res.status(400).json({ 
+          error: 'invalid_grant',
+          error_description: 'PKCE verification failed'
+        });
+      }
+    }
     
     // Mark authorization code as used
     authCodes[authCodeIndex].used = true;
